@@ -1,1 +1,1 @@
-{"at":"2026-12-18T09:57:03.142Z","ok":true,"messaggio":"Dati pubblicati.","generated":"2026-12-18T09:46:50.539Z","camere":4136,"ordini":2645,"chiamate":59,"nota":"registro /root/.claude/projects/-home-claude-alpstaygruppi/f0181f08-1b9c-5e5b-b43a-9483fd81a84e.jsonl (contiene il segno di questa esecuzione; registri trovati: 1); interrogazioni viste finora: 59"}
+{"at":"2026-12-18T10:54:32.469Z","ok":false,"messaggio":"lettura dei soggiorni: 3 tentativi falliti. Ultimo errore: Invalid input: correct the named field and use the allowed value or bound."}
