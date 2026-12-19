@@ -1597,7 +1597,10 @@ async function next(args) {
     const row = cached.get(id);
     return row ? String(row.order_number) : "";
   };
-  const stale = needed.filter((id) => (stayOrder.get(id) || 0) >= 3 && !read.has(id) && numberOf(id) && !byNumber.has(numberOf(id)));
+  // Importi dei possibili gruppi già noti: si rileggono solo alla prima esecuzione del giorno (risparmio di chiamate).
+  // Gli ordini nuovi arrivano comunque dalla lettura "ordini recenti"; le modifiche agli importi dei gruppi esistenti si vedono dal giorno dopo.
+  const firstRunToday = !previous || romeToday(new Date(previous.generated)) !== run.today;
+  const stale = firstRunToday ? needed.filter((id) => (stayOrder.get(id) || 0) >= 3 && !read.has(id) && numberOf(id) && !byNumber.has(numberOf(id))) : [];
   if (stale.length) {
     const numbers = stale.slice(0, IN_LIMIT).map((id) => Number(numberOf(id)));
     ask({ view: "curated_order_balances", filters: [{ field: "order_number", op: "in", value: numbers }], limit: PAGE_LIMIT }, `importi aggiornati dei possibili gruppi: ne mancano ${stale.length}.`);

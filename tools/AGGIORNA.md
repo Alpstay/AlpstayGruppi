@@ -36,7 +36,7 @@ siano complete e scrive il file cifrato.
      (dopo tre errori di fila si ferma da solo).
    - `PRONTO`: il file `scatola.json` è scritto e verificato. Vai al passo 3.
    - `ERRORE`: fermati, pubblica solo `scatola-stato.json` (passo 3, senza `scatola.json`) e riporta il messaggio.
-   Servono di solito 30–40 chiamate (la prima volta circa 70). Non fermarti a metà.
+   Servono di solito 15–30 chiamate (la prima esecuzione del giorno qualcuna in più, la prima volta in assoluto circa 70). Non fermarti a metà.
 3. Pubblica: `git add scatola.json scatola-stato.json` (con `ERRORE` solo `scatola-stato.json`), commit
    `Dati La Scatola <AAAA-MM-GG>`, `git push origin HEAD:main`. Se il push è rifiutato perché nel
    frattempo il repository è cambiato, non fare rebase né merge: copia `scatola.json` e
