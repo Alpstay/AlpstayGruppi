@@ -18,8 +18,8 @@ siano complete e scrive il file cifrato.
   ricopiano a mano**: non salvarle tu in un file, non riassumerle, non riscriverle. Ci pensa il programma.
 - Gli argomenti stampati dal programma si copiano **identici** nella chiamata allo strumento
   (stessi filtri, stesso cursore, stesso `limit`). Non aggiungere e non togliere nulla.
-- Il repository è pubblico: si pubblicano solo `scatola.json` (cifrato) e `scatola-stato.json` (esito
-  dell'esecuzione, scritto dal programma, senza dati personali). Nessun dato di prenotazioni o ospiti va
+- Il repository è pubblico: si pubblicano solo `scatola.json` (cifrato), `scatola-cache.json` (cifrato, serve
+  all'aggiornamento successivo) e `scatola-stato.json` (esito dell'esecuzione, scritto dal programma, senza dati personali). Nessun dato di prenotazioni o ospiti va
   in altri file, nel messaggio di commit o nel riepilogo. La chiave non va scritta in nessun file.
 - Non modificare `index.html` né i file in `tools/`.
 - Se il programma risponde `ERRORE`, non pubblicare `scatola.json`: pubblica solo `scatola-stato.json`
@@ -37,11 +37,11 @@ siano complete e scrive il file cifrato.
    - `PRONTO`: il file `scatola.json` è scritto e verificato. Vai al passo 3.
    - `ERRORE`: fermati, pubblica solo `scatola-stato.json` (passo 3, senza `scatola.json`) e riporta il messaggio.
    Servono di solito 15–30 chiamate (la prima esecuzione del giorno qualcuna in più, la prima volta in assoluto circa 70). Non fermarti a metà.
-3. Pubblica: `git add scatola.json scatola-stato.json` (con `ERRORE` solo `scatola-stato.json`), commit
+3. Pubblica: `git add scatola.json scatola-cache.json scatola-stato.json` (con `ERRORE` solo `scatola-stato.json`), commit
    `Dati La Scatola <AAAA-MM-GG>`, `git push origin HEAD:main`. Se il push è rifiutato perché nel
-   frattempo il repository è cambiato, non fare rebase né merge: copia `scatola.json` e
-   `scatola-stato.json` in una cartella temporanea fuori dal repository, `git fetch origin main`,
-   `git reset --hard origin/main`, rimetti al loro posto i due file (con `ERRORE` solo
+   frattempo il repository è cambiato, non fare rebase né merge: copia `scatola.json`,
+   `scatola-cache.json` e `scatola-stato.json` in una cartella temporanea fuori dal repository, `git fetch origin main`,
+   `git reset --hard origin/main`, rimetti al loro posto i tre file (con `ERRORE` solo
    `scatola-stato.json`), poi di nuovo add, commit e push. Una volta sola. Se è rifiutato con errore 403
    non insistere: scrivilo nel riepilogo.
    Dopo il push controlla con `git log origin/main -1` che il commit sia arrivato.
@@ -49,6 +49,11 @@ siano complete e scrive il file cifrato.
    (non contengono dati personali).
 
 ## Note
+
+- **Lettura completa o parziale.** La prima esecuzione del giorno legge tutto da La Scatola. Le successive dello
+  stesso giorno chiedono solo le prenotazioni modificate o cancellate dopo l'ultima lettura (vista
+  `curated_reservations`) e rileggono solo quegli ordini: di solito 2–4 chiamate. Il programma decide da solo e
+  lo scrive nella riga `modo:`. Per forzare una lettura completa: `start "<CHIAVE>" --completo`.
 
 - Il programma trova da solo il registro della sessione (`~/.claude/projects/…/*.jsonl`). Se dice che
   non lo trova, passa il percorso a `start` con `--transcript <file>`.

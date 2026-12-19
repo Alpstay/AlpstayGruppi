@@ -1490,6 +1490,46 @@ async function loadPrevious(run) {
     return null;
   }
 }
+// --- Aggiornamento parziale -------------------------------------------------------------
+// Accanto a scatola.json si pubblica scatola-cache.json (cifrato con la stessa chiave): i soggiorni e gli
+// importi grezzi dell'ultima lettura. La prima esecuzione del giorno legge tutto da La Scatola; le
+// successive chiedono solo le prenotazioni modificate o cancellate dopo l'ultima lettura
+// (curated_reservations.source_updated_at) e rileggono solo quegli ordini. Gli ID si copiano identici.
+var CACHE_FILE = "scatola-cache.json";
+var CACHE_MARGIN_MIN = 120;
+var INCREMENTAL_MAX_ORDERS = 400;
+var STAY_FIELDS = ["reservation_id", "order_id", "property_name", "arrival", "departure", "room_name", "adults", "children", "is_option"];
+var BALANCE_FIELDS = ["order_id", "order_number", "creation_date", "order_total", "collected_amount", "collected_refunded_amount", "open_balance"];
+var pick = (r, fields) => {
+  const o = {};
+  for (const f of fields) if (r[f] !== void 0) o[f] = r[f];
+  return o;
+};
+var cacheAad = (generated) => new TextEncoder().encode(`alpstay-gruppi|scatola-cache|1|${generated}`);
+var cachePath = (run) => join(dirname(run.out), CACHE_FILE);
+async function saveCache(run, generated, stayRows, balanceRows) {
+  const k = await importKey(run.key, "encrypt");
+  const body = { v: 1, generated, from: run.from, stays: stayRows.map((r) => pick(r, STAY_FIELDS)), balances: balanceRows.map((r) => pick(r, BALANCE_FIELDS)) };
+  const packed = await pipe(new TextEncoder().encode(JSON.stringify(body)), new CompressionStream("gzip"));
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const sealed = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv, additionalData: cacheAad(generated) }, k, packed));
+  writeFileSync(cachePath(run), `${JSON.stringify({ v: 1, generated, alg: ALG, iv: toBase64(iv, false), data: toBase64(sealed, false) })}\n`);
+}
+async function loadCache(run) {
+  const file = cachePath(run);
+  if (!existsSync(file)) return null;
+  try {
+    const env = JSON.parse(readFileSync(file, "utf8"));
+    const k = await importKey(run.key, "decrypt");
+    const packed = new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv: fromBase64(env.iv), additionalData: cacheAad(env.generated) }, k, fromBase64(env.data)));
+    const body = JSON.parse(new TextDecoder().decode(await pipe(packed, new DecompressionStream("gzip"))));
+    if (!isRecord3(body) || body.v !== 1 || body.generated !== env.generated || !Array.isArray(body.stays) || !Array.isArray(body.balances)) return null;
+    return body;
+  } catch {
+    return null;
+  }
+}
 function start(args) {
   const key = args[0] || "";
   if (!isFeedKey(key)) fail('la chiave passata a "start" non ha la forma giusta (43 caratteri).');
@@ -1498,7 +1538,7 @@ function start(args) {
   const today = flag(args, "--today") || romeToday(/* @__PURE__ */ new Date());
   const transcript = flag(args, "--transcript");
   const token = `esecuzione-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-  const run = { since: (/* @__PURE__ */ new Date()).toISOString(), from: today, to: shiftDay(today, days), key, out: resolve(flag(args, "--out") || "scatola.json"), transcript: transcript ? resolve(transcript) : null, today, byDateOver: Number(flag(args, "--by-date-over") || BOOTSTRAP_BY_DATE), token };
+  const run = { since: (/* @__PURE__ */ new Date()).toISOString(), from: today, to: shiftDay(today, days), key, out: resolve(flag(args, "--out") || "scatola.json"), transcript: transcript ? resolve(transcript) : null, today, byDateOver: Number(flag(args, "--by-date-over") || BOOTSTRAP_BY_DATE), token, full: args.includes("--completo") };
   mkdirSync(WORK, { recursive: true });
   writeFileSync(RUN_FILE, JSON.stringify(run), { mode: 384 });
   console.log(`Avviato [${token}]: arrivi dal ${run.from} al ${run.to}, file ${run.out}.`);
@@ -1542,30 +1582,67 @@ async function next(args) {
     order_by: [{ field: "arrival", direction: "asc" }],
     limit: PAGE_LIMIT
   };
-  const stays = follow(calls, staysQuery);
-  broken(stays, "lettura dei soggiorni");
-  const total = stays.pages.length ? stays.pages[0].page?.total ?? null : null;
-  if (stays.next) ask(stays.next, `soggiorni, ${stays.rows.length} righe lette${total !== null ? ` su ${total}` : ""}.`);
-  const stayKey = (x) => isRecord3(x) ? `${text2(x.reservation_id)}|${text2(x.room_name)}|${text2(x.arrival)}` : "";
-  const distinct = new Set(stays.rows.map(stayKey)).size;
-  if (total !== null && stays.rows.length !== total || distinct !== stays.rows.length) {
-    if (stays.starts >= 3) fail(`i soggiorni cambiano durante la lettura (${stays.rows.length} righe, ${distinct} distinte, ${total} dichiarate) anche al terzo tentativo.`);
-    ask({ ...staysQuery }, "i dati sono cambiati durante la lettura dei soggiorni: si rilegge da capo.");
+  const previous = await loadPrevious(run);
+  const cache = run.full ? null : await loadCache(run);
+  // Parziale solo se la cache è di oggi (ora di Roma) e copre la stessa finestra: la prima esecuzione del giorno legge tutto.
+  let incremental = !!(cache && previous && romeToday(new Date(cache.generated)) === run.today && cache.from === run.from);
+  let stays;
+  let changedOrders = /* @__PURE__ */ new Set();
+  let modeNote = "lettura completa";
+  if (incremental) {
+    const sinceT = new Date(Date.parse(cache.generated) - CACHE_MARGIN_MIN * 6e4).toISOString();
+    const changes = follow(calls, { view: "curated_reservations", filters: [{ field: "source_updated_at", op: "gte", value: sinceT }, { field: "arrival", op: "gte", value: run.from }], order_by: [{ field: "arrival", direction: "asc" }], limit: PAGE_LIMIT });
+    broken(changes, "lettura delle prenotazioni modificate");
+    if (changes.next) ask(changes.next, `prenotazioni modificate o cancellate dopo le ${sinceT}, ${changes.rows.length} lette.`);
+    for (const r of changes.rows) if (isRecord3(r) && text2(r.order_id)) changedOrders.add(text2(r.order_id));
+    if (changedOrders.size > INCREMENTAL_MAX_ORDERS) incremental = false;
+    else {
+      const ids = Array.from(changedOrders).sort();
+      const pages = [...changes.pages];
+      const fresh = [];
+      for (let k = 0; k < ids.length; k += IN_LIMIT) {
+        const chunk = follow(calls, { view: "curated_operational_stays", filters: [{ field: "order_id", op: "in", value: ids.slice(k, k + IN_LIMIT) }], limit: PAGE_LIMIT });
+        broken(chunk, "lettura dei soggiorni modificati");
+        if (chunk.next) ask(chunk.next, `soggiorni degli ordini modificati: gruppo ${k / IN_LIMIT + 1} di ${Math.ceil(ids.length / IN_LIMIT)}.`);
+        pages.push(...chunk.pages);
+        fresh.push(...chunk.rows);
+      }
+      const inWindow = (r) => isRecord3(r) && typeof r.arrival === "string" && r.arrival >= run.from && r.arrival <= run.to;
+      const kept = cache.stays.filter((r) => inWindow(r) && !changedOrders.has(text2(r.order_id)));
+      stays = { pages, rows: [...kept, ...fresh.filter(inWindow)] };
+      modeNote = `aggiornamento parziale: ${changedOrders.size} ordini cambiati dalle ${sinceT}`;
+    }
   }
+  if (!incremental) {
+    stays = follow(calls, staysQuery);
+    broken(stays, "lettura dei soggiorni");
+    const total = stays.pages.length ? stays.pages[0].page?.total ?? null : null;
+    if (stays.next) ask(stays.next, `soggiorni, ${stays.rows.length} righe lette${total !== null ? ` su ${total}` : ""}.`);
+    const stayKey = (x) => isRecord3(x) ? `${text2(x.reservation_id)}|${text2(x.room_name)}|${text2(x.arrival)}` : "";
+    const distinct = new Set(stays.rows.map(stayKey)).size;
+    if (total !== null && stays.rows.length !== total || distinct !== stays.rows.length) {
+      if (stays.starts >= 3) fail(`i soggiorni cambiano durante la lettura (${stays.rows.length} righe, ${distinct} distinte, ${total} dichiarate) anche al terzo tentativo.`);
+      ask({ ...staysQuery }, "i dati sono cambiati durante la lettura dei soggiorni: si rilegge da capo.");
+    }
+  }
+  if (!stays.pages.length) fail("nessuna risposta di La Scatola registrata.");
   if (!stays.rows.length) fail("La Scatola non ha restituito nessun soggiorno.");
   const stayOrder = /* @__PURE__ */ new Map();
   for (const r of stays.rows) if (isRecord3(r) && text2(r.order_id)) stayOrder.set(text2(r.order_id), (stayOrder.get(text2(r.order_id)) || 0) + 1);
   const needed = Array.from(stayOrder.keys());
-  const previous = await loadPrevious(run);
   const cached = /* @__PURE__ */ new Map();
   if (previous) {
     for (const o of previous.orders) {
       cached.set(o.orderId, { order_id: o.orderId, order_number: o.orderNumber, creation_date: o.createdAt, order_total: o.total, collected_amount: o.collected, collected_refunded_amount: o.refunded, open_balance: o.openBalance });
     }
   }
+  if (incremental) {
+    for (const b of cache.balances) if (isRecord3(b) && text2(b.order_id) && !cached.has(text2(b.order_id))) cached.set(text2(b.order_id), b);
+    for (const id of changedOrders) cached.delete(id);
+  }
   const sinceDate = previous ? [shiftDay(previous.generated.slice(0, 10), -2), shiftDay(run.today, -7)].sort()[0] : needed.length > run.byDateOver ? shiftDay(run.today, -560) : null;
   const none = { pages: [], rows: [], next: null, failures: 0, starts: 0 };
-  const recent = sinceDate ? follow(calls, { view: "curated_order_balances", filters: [{ field: "creation_date", op: "gte", value: sinceDate }], order_by: [{ field: "creation_date", direction: "asc" }], limit: PAGE_LIMIT }) : none;
+  const recent = sinceDate && !incremental ? follow(calls, { view: "curated_order_balances", filters: [{ field: "creation_date", op: "gte", value: sinceDate }], order_by: [{ field: "creation_date", direction: "asc" }], limit: PAGE_LIMIT }) : none;
   broken(recent, "lettura degli ordini recenti");
   if (recent.next) ask(recent.next, `ordini creati dal ${sinceDate}, ${recent.rows.length} letti${recent.pages.length ? ` su ${recent.pages[0].page?.total ?? "?"}` : ""}.`);
   const read = /* @__PURE__ */ new Map();
@@ -1599,7 +1676,7 @@ async function next(args) {
   };
   // Importi dei possibili gruppi già noti: si rileggono solo alla prima esecuzione del giorno (risparmio di chiamate).
   // Gli ordini nuovi arrivano comunque dalla lettura "ordini recenti"; le modifiche agli importi dei gruppi esistenti si vedono dal giorno dopo.
-  const firstRunToday = !previous || romeToday(new Date(previous.generated)) !== run.today;
+  const firstRunToday = !previous || run.full || romeToday(new Date(previous.generated)) !== run.today;
   const stale = firstRunToday ? needed.filter((id) => (stayOrder.get(id) || 0) >= 3 && !read.has(id) && numberOf(id) && !byNumber.has(numberOf(id))) : [];
   if (stale.length) {
     const numbers = stale.slice(0, IN_LIMIT).map((id) => Number(numberOf(id)));
@@ -1672,10 +1749,12 @@ async function next(args) {
   if (JSON.stringify(back.rows) !== JSON.stringify(rows)) fail("il file riletto non coincide con i dati di partenza.");
   writeFileSync(run.out, `${JSON.stringify(envelope)}
 `);
+  await saveCache(run, snap.fetchedAt, stays.rows, balanceRows);
   summary(snap, previous, needed.filter((id) => read.has(id)).length, needed.filter((id) => !read.has(id)).length);
-  console.log(`verifica OK: scritto ${run.out} (${Math.round(statSync(run.out).size / 1024)} KB, cifrato).`);
-  writeStatus(true, "Dati pubblicati.", { generated: snap.fetchedAt, camere: rows.length, ordini: snap.balances.length, chiamate: calls.length, nota: transcriptNote });
-  console.log(`PRONTO: pubblica scatola.json e ${STATUS_FILE} (git add, commit, push).`);
+  console.log(`  modo: ${modeNote}.`);
+  console.log(`verifica OK: scritto ${run.out} (${Math.round(statSync(run.out).size / 1024)} KB, cifrato) e ${CACHE_FILE}.`);
+  writeStatus(true, "Dati pubblicati.", { generated: snap.fetchedAt, camere: rows.length, ordini: snap.balances.length, chiamate: calls.length, modo: modeNote, nota: transcriptNote });
+  console.log(`PRONTO: pubblica scatola.json, ${CACHE_FILE} e ${STATUS_FILE} (git add, commit, push).`);
 }
 async function verify(args) {
   const [file, key] = args;
